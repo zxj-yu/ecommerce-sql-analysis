@@ -1,244 +1,259 @@
-# 电商增长分析：五个业务问题，以及它们背后的口径陷阱
+# E-Commerce Growth Analysis: Five Business Questions and the Metric Traps Behind Them
 
-> 本项目用纯 SQL 分析巴西电商平台 Olist 的 10 万笔真实订单。
+> This project uses pure SQL to analyse ~100,000 real orders from the Brazilian e-commerce platform Olist.
 >
-> **核心命题：同一个「GMV」，四种都合理的口径，会算出不同的月度增长——
-> 在某些月份，一种口径显示增长，另一种显示下滑。** 本项目把这四种口径全部实现并对比，
-> 说明每种口径服务于什么决策。
+> **Central thesis: a single "GMV" number, computed four equally-defensible ways, produces different
+> month-over-month growth — and in some months one definition shows growth while another shows decline.**
+> This project implements all four definitions, compares them, and documents which decision each one serves.
 >
-> 所以重点不是"我会写 SQL"，而是「一个数字被算出来之前，有多少个判断必须先被做出来」。
+> The point isn't "I can write SQL." It's *how many judgment calls have to be made before a number even exists.*
 
-> 📌 说明：本 README 聚焦**方法与思路**，具体数值请按下方「复现步骤」跑一遍得到——
-> 刻意不把结果数字写死，避免仓库里留下一份可能过时或对不上的数据。
-> 每个 SQL 文件末尾都有对应的结论区，跑完即可填入。
-
----
-
-## 目录
-
-| 文件 | 回答的问题 | 技术看点 |
-|------|-----------|---------|
-| [`sql/02_data_quality.sql`](sql/02_data_quality.sql) | 这份数据能信吗？ | 粒度校验、孤儿记录、`NOT EXISTS` vs `NOT IN` |
-| [`sql/03_gmv_definitions.sql`](sql/03_gmv_definitions.sql) | GMV 到底是多少？ | 指标层设计、口径分歧量化 |
-| [`sql/04_cohort_retention.sql`](sql/04_cohort_retention.sql) | 用户会回来吗？ | Cohort 网格补全、右删失处理、RFM |
-| [`sql/05_funnel.sql`](sql/05_funnel.sql) | 订单卡在哪一步？ | 时间窗漏斗、分位数、履约→差评归因 |
-| [`sql/06_ab_test.sql`](sql/06_ab_test.sql) | 实验结果可信吗？ | SRM 检验、A/A 校准、MDE 测算 |
-| [`sql/07_query_optimization.sql`](sql/07_query_optimization.sql) | 为什么这个查询慢？ | 执行计划诊断、三个优化案例 |
+> 📌 Note: this README focuses on **method and reasoning**. Concrete figures are intentionally left out —
+> reproduce them by running the project (see *How to reproduce* below). Hard-coding results into a repo
+> risks leaving behind numbers that go stale or fail to match. Every SQL file ends with a conclusions block
+> to fill in once you've run it.
 
 ---
 
-## 🔍 发现一：用错一个 ID，复购率会变成 0%——而且不报错
+## Contents
 
-Olist 的客户表有两个 ID：
-
-- `customer_id` —— **订单级**标识。同一个人每下一单，就拿到一个全新的 ID。
-- `customer_unique_id` —— 真实的人。
-
-用 `customer_id` 做留存分析，SQL 语法完全正确、不抛任何异常，
-但**复购率会恒等于 0%**——因为每个 `customer_id` 只对应一单，
-系统里永远不存在"下过两单的人"。换成 `customer_unique_id` 才能看到真实的回头客。
-
-`02_data_quality.sql` 里并排跑了这两个版本，让错误结论和正确结论直接对照。
-
-这类 bug 最危险的地方在于**它不会失败**。它只会安静地告诉你
-"我们平台没有回头客"，然后这个结论就进了周报。
-
-> 我从这里养成的习惯：拿到新数据集，第一件事是对每个候选主键跑
-> `count(*)` vs `count(distinct key)`，先搞清楚每张表的真实粒度，再写任何业务逻辑。
+| File | Question it answers | Technical focus |
+|------|---------------------|-----------------|
+| [`sql/02_data_quality.sql`](sql/02_data_quality.sql) | Can this data be trusted? | Grain checks, orphan records, `NOT EXISTS` vs `NOT IN` |
+| [`sql/03_gmv_definitions.sql`](sql/03_gmv_definitions.sql) | What actually *is* GMV? | Metric-layer design, quantifying definition drift |
+| [`sql/04_cohort_retention.sql`](sql/04_cohort_retention.sql) | Do customers come back? | Cohort grid completion, right-censoring, RFM |
+| [`sql/05_funnel.sql`](sql/05_funnel.sql) | Where do orders stall? | Time-windowed funnel, percentiles, delivery→review attribution |
+| [`sql/06_ab_test.sql`](sql/06_ab_test.sql) | Are the experiment results credible? | SRM check, A/A calibration, MDE sizing |
+| [`sql/07_query_optimization.sql`](sql/07_query_optimization.sql) | Why is this query slow? | Execution-plan diagnosis, three optimization cases |
 
 ---
 
-## 🔍 发现二：四种 GMV 口径，服务于四种不同决策
+## 🔍 Finding 1: Use the wrong ID and repeat-purchase rate becomes 0% — silently
 
-老板问"上个月 GMV 多少"，在报数之前必须先回答三个问题：
-**取消的订单算不算？运费算不算？优惠券抵扣要不要扣？**
+Olist's customer table has two IDs:
 
-| 口径 | 含取消单 | 含运费 | 扣优惠券 | 服务于 |
-|------|---------|-------|---------|--------|
-| A 总成交额 | ✅ | ✅ | ❌ | 对外宣传平台规模 |
-| B 有效成交额 | ❌ | ✅ | ❌ | 运营团队考核（默认口径） |
-| C 商品成交额 | ❌ | ❌ | ❌ | 品类/选品分析 |
-| D 实收金额 | ❌ | ✅ | ✅ | 财务对账、现金流 |
+- `customer_id` — an **order-level** identifier. The same person gets a brand-new ID on every order.
+- `customer_unique_id` — the actual person.
 
-**没有哪个是"对"的**——选哪个取决于这个数字要拿去做什么决策。
-`03_gmv_definitions.sql` 把四种口径实现成一个可复用的指标视图（`v_order_gmv`），
-口径变更时只改一处，所有下游查询自动一致。这正是 dbt / 指标平台在解决的问题，
-用纯 SQL 也能表达出这个思想。
+Run a retention analysis on `customer_id` and the SQL is syntactically perfect and throws no error,
+but **the repeat-purchase rate is identically 0%** — because each `customer_id` maps to exactly one order,
+so a "person who ordered twice" can never exist. Only `customer_unique_id` reveals real returning customers.
 
-**真正致命的不是总量差异，而是趋势差异。**
-文件最后一个查询会逐月对比四种口径的环比增长，并标出「一种口径说涨、另一种说跌」的月份。
-如果团队没有统一口径，这种月份的复盘会就是在吵定义，而不是在讨论业务。
+`02_data_quality.sql` runs both versions side by side so the wrong conclusion and the right one sit next to each other.
 
-> 一个能直接讲的技术点：这里用 `LEFT JOIN` 而非 `INNER JOIN`，
-> 因为取消的订单可能没有明细/支付记录，用 `INNER JOIN` 会把它们悄悄丢掉，
-> 那样"含取消单"的口径 A 就名不副实了——**join 类型的选择直接改变了指标定义**。
+The dangerous part of this bug is that **it never fails**. It just quietly tells you "we have no returning
+customers," and that conclusion goes straight into the weekly report.
+
+> The habit this taught me: on any new dataset, the first thing I do is run `count(*)` vs `count(distinct key)`
+> on every candidate key, establishing each table's true grain before writing any business logic.
 
 ---
 
-## 🔍 发现三：Cohort 矩阵右下角应该是 NULL，不是 0
+## 🔍 Finding 2: Four GMV definitions, each serving a different decision
 
-做留存矩阵有两个几乎人人都踩的坑：
+When a manager asks "what was GMV last month," three questions must be answered before reporting a number:
+**Do cancelled orders count? Does shipping count? Are voucher discounts deducted?**
 
-**坑 1：没有活动的月份会从结果里消失。**
-`GROUP BY` 只输出有数据的组合，中间空档的月份直接不见了，
-画出来的留存曲线是断的。
-解法：用 `generate_series` 先造完整的 (cohort × period) 网格，再 `LEFT JOIN` 真实数据。
+| Definition | Incl. cancelled | Incl. shipping | Deduct vouchers | Serves |
+|------------|-----------------|----------------|-----------------|--------|
+| A Gross merchandise | ✅ | ✅ | ❌ | Reporting platform scale externally |
+| B Valid GMV | ❌ | ✅ | ❌ | Operations targets (default) |
+| C Goods GMV | ❌ | ❌ | ❌ | Category / assortment analysis |
+| D Cash collected | ❌ | ✅ | ✅ | Finance reconciliation, cash flow |
 
-**坑 2：还没到时间的期数被填成了 0。**
-2018 年 7 月的 cohort 根本还没活到 M6，但很多写法会给它一个 `0.00`。
-下游图表会把这个 0 画成「留存归零」，形成一条完全虚构的断崖。
+**None of them is "the right one"** — the choice depends on what decision the number feeds.
+`03_gmv_definitions.sql` implements all four as a single reusable metric view (`v_order_gmv`), so a change
+in definition happens in one place and every downstream query stays consistent. This is exactly the problem
+dbt / metric layers solve — and it can be expressed in pure SQL.
 
-本项目的处理：`generate_series` 的上限**按每个 cohort 各自计算**，
-未观察到的格子从源头就不生成；透视表里则显式返回 `NULL`。
-所以矩阵右下角是一片 NULL 的阶梯——那是正确的，不是漏算：
+**The real danger isn't the difference in totals — it's the difference in trend.** The file's final query
+compares month-over-month growth across all four definitions and flags months where one says "up" and another
+says "down." Without a shared definition, the review meeting for such a month is an argument about definitions,
+not about the business.
+
+> A concrete technical point worth explaining: this uses `LEFT JOIN`, not `INNER JOIN`, because cancelled
+> orders may have no line items / payment records. `INNER JOIN` would silently drop them, and definition A
+> ("includes cancelled orders") would no longer live up to its name — **the choice of join type changes the
+> metric definition itself.**
+
+---
+
+## 🔍 Finding 3: The bottom-right of a cohort matrix should be NULL, not 0
+
+Two traps almost everyone hits when building a retention matrix:
+
+**Trap 1: months with no activity vanish from the results.**
+`GROUP BY` only emits combinations that have data, so empty gap-months disappear and the retention curve
+comes out broken. Fix: use `generate_series` to build a complete (cohort × period) grid first, then `LEFT JOIN`
+the real data.
+
+**Trap 2: periods that haven't happened yet get filled with 0.**
+The July-2018 cohort simply hasn't lived to reach M6, yet many implementations hand it a `0.00`.
+Downstream charts render that 0 as "retention dropped to zero," producing an entirely fictitious cliff.
+
+This project's handling: the upper bound of `generate_series` is **computed per cohort**, so unobserved cells
+are never generated in the first place; the pivot then returns an explicit `NULL`. The bottom-right of the
+matrix is therefore a staircase of NULLs — which is correct, not a gap:
 
 ```
-cohort    用户数  可观察期数   M0     M1    M2    M3    M4    M5    M6
-2018-03    ...       5       100.0  ...   ...   ...   ...   ...   NULL
-2018-04    ...       4       100.0  ...   ...   ...   ...  NULL   NULL
-2018-06    ...       2       100.0  ...   ...  NULL  NULL  NULL   NULL
-2018-07    ...       1       100.0  ...  NULL  NULL  NULL  NULL   NULL
+cohort    users  observable_periods   M0     M1    M2    M3    M4    M5    M6
+2018-03    ...          5             100.0  ...   ...   ...   ...   ...   NULL
+2018-04    ...          4             100.0  ...   ...   ...   ...  NULL   NULL
+2018-06    ...          2             100.0  ...   ...  NULL  NULL  NULL   NULL
+2018-07    ...          1             100.0  ...  NULL  NULL  NULL  NULL   NULL
 ```
 
-> 如果你的矩阵右下角是一片 0，它是错的，而且没有任何人会提醒你。
+> If the bottom-right of your matrix is full of 0s, it's wrong — and nobody will ever warn you.
 
-文件里还附了一个 RFM 分群，用来回答"哪些用户值多少钱"——留存讲"还在不在"，RFM 讲"值多少钱"，两个一起看才完整。
-
----
-
-## 🔍 发现四：「最终签收率」会掩盖真实的体验问题
-
-只报"最终签收率很高"是不够的。`05_funnel.sql` 用一组时间窗（1/3/7/15/30/60 天）
-分别计算支付、发货、签收的达成率，把"履约最终能完成"和"用户要等多久"这两件事拆开：
-
-| 时间窗 | 支付通过率 | 发货率 | 签收率 |
-|--------|-----------|-------|--------|
-| 1 天 | … | … | … |
-| 7 天 | … | … | … |
-| 15 天 | … | … | … |
-| 30 天 | … | … | … |
-
-（数字按复现步骤跑出后填入。）
-
-结论的方向是清晰的：**最终签收率高，但短时间窗内的签收率会低很多**——
-说明履约最终能完成，但用户平均等待时间偏长。这是体验问题，不是履约能力问题，
-两者的解法完全不同。
-
-文件还把**履约延迟和评价分数关联**起来：按"提前 / 准时 / 延迟 1-3 天 / 延迟 7 天以上"分桶，
-看差评率如何随延迟陡增。这条关联能直接换算成行动建议——降低延迟率能减少多少差评。
-
-### 一个必须说明的取舍
-
-`order_status` 和时间戳会互相矛盾：有订单状态是 `delivered`，却没有签收时间。
-
-**我选择以时间戳为准**，因为状态字段是可被人工修改的运营态字段，
-而时间戳是系统事件的产物。换个人可能会做相反的选择，两份报告的"签收率"就会对不上——
-这正是口径文档必须存在的原因。
+The file also includes an RFM segmentation to answer "how much is each customer worth" — retention tells you
+*whether they're still here*, RFM tells you *how much they're worth*; you need both.
 
 ---
 
-## 🔍 发现五：一个校准过的 A/B 分析管道
+## 🔍 Finding 4: "Final delivery rate" hides the real experience problem
 
-数据集本身没有实验，所以分组用 md5 哈希构造。
-这意味着**它本质上是一个 A/A 测试**——而这不是缺陷，是最有价值的部分：
-A/A 测试是验证实验平台正确性的标准手段。
+Reporting only a high final delivery rate is not enough. `05_funnel.sql` computes the completion rate for
+payment, shipping and delivery across a set of time windows (1/3/7/15/30/60 days), separating "fulfilment
+eventually completes" from "how long the customer waits":
 
-`06_ab_test.sql` 严格按三道关走：
+| Window | Payment approved | Shipped | Delivered |
+|--------|------------------|---------|-----------|
+| 1 day | … | … | … |
+| 7 days | … | … | … |
+| 15 days | … | … | … |
+| 30 days | … | … | … |
 
-**关卡 1：SRM 检验（Sample Ratio Mismatch）**
-先用卡方检验确认分流比例没有失衡。分流本身如果是坏的，后面算得再精确也是在给错误数据做精确计算。
-（用 α=0.001 而非 0.05：SRM 一旦出现通常是严重系统 bug，宁可漏报也不要频繁误报。）
+(Fill in the figures after reproducing.)
 
-**关卡 2：分析单元 = 随机化单元**
-按用户随机化，就必须按用户聚合后再比较。
-直接按订单比较，重度用户会贡献多行，方差被低估，制造出虚假的显著性。
+The direction of the conclusion is clear: **the final delivery rate is high, but the delivery rate within a
+short window is much lower** — meaning fulfilment does complete, but average wait time is long. That's an
+experience problem, not a fulfilment-capacity problem, and the two have completely different fixes.
 
-**关卡 3：A/A 校准**
-跑 20 次不同 salt 的 A/A 测试，统计假阳性次数。
-理论期望约 1 次（二项分布 B(20, 0.05) 的 95% 区间约为 0~3）。
-假阳性率落在理论范围内 → 分析管道正确。
+The file also **links delivery delay to review score**: bucketing by "early / on-time / 1–3 days late /
+7+ days late" and seeing how the bad-review rate climbs steeply with delay. That relationship converts
+directly into an action: how many bad reviews a given reduction in the delay rate would prevent.
 
-**加分：MDE 测算**
-业务方真正想知道的往往不是"显著吗"，而是"如果真有 2% 的提升，现在的流量能检测出来吗"。
-文件会算出当前样本量下 GMV 指标的最小可检测效应（MDE）。
-由于 GMV 是重尾分布、变异系数高，MDE 会偏大——
-实践中我会建议做 winsorize 或改用方差更小的代理指标。
+### A trade-off that must be stated
 
----
+`order_status` and the timestamps contradict each other: some orders have status `delivered` but no delivery
+timestamp.
 
-## ⚡ 查询优化：三个案例
-
-`07_query_optimization.sql` 里每个案例都有【慢版本】和【快版本】两段，
-依次跑 `EXPLAIN (ANALYZE, BUFFERS)` 即可看到执行计划的差异。
-重点不是"快了多少倍"，而是**能说清为什么**：
-
-### 案例 1：相关子查询 → 窗口函数
-慢版本用相关子查询做排名，执行计划里会出现 `SubPlan` 节点、`loops` 等于外层行数——
-这就是 N+1 模式（O(n²)）的直接证据。改用 `row_number() OVER (PARTITION BY ...)` 后
-变成单次 `WindowAgg`（`loops=1`）。关键不是"窗口函数更快"，而是**消除了每行触发的重复扫描**。
-
-### 案例 2：函数包裹列导致索引失效
-`WHERE to_char(ts,'YYYY-MM') = '2018-03'` 会走全表扫描，
-因为索引存的是 `ts` 的值、不是 `to_char(ts)` 的值。
-改写成 sargable 的范围条件 `ts >= '2018-03-01' AND ts < '2018-04-01'` 即可用上索引
-（`Seq Scan` → `Index Scan`）。
-
-> 顺带一个静默 bug：`BETWEEN '2018-03-01' AND '2018-03-31'` 会漏掉
-> 3 月 31 日当天 00:00 之后的所有订单。一个月少算一天。所以时间范围一律用 `>=` 配 `<`。
-
-### 案例 3：谓词下推
-慢版本先把所有表 join 起来再过滤，`Hash Join` 之后的中间结果集远大于最终结果——
-大量 join 工作是浪费的。把过滤下推到 join 之前（用 `CTE AS MATERIALIZED` 先缩小订单集），
-中间结果集缩小一个数量级。同时删掉了一个完全没被用到的 `customers` join——
-这类"僵尸 join"在长期迭代的报表 SQL 里非常常见。
-
-> 记录优化时我按这个结构：现象 → 证据（哪个节点是瓶颈）→ 归因 → 方案 → 结果 → **代价**。
-> 最后一项最重要：`MATERIALIZED` 阻止了优化器内联，数据分布变化时可能反而变慢，需要定期复核。
-> 能说出代价，说明是在权衡，而不是背"SQL 优化 20 条军规"。
+**I chose to trust the timestamp**, because status is an operational field that can be edited by hand, whereas
+the timestamp is the product of a system event. Someone else might make the opposite choice, and the two
+reports' "delivery rate" would no longer match — which is precisely why a metric-definition document has to exist.
 
 ---
 
-## 🚀 复现步骤
+## 🔍 Finding 5: A calibrated A/B analysis pipeline
+
+The dataset has no experiment, so groups are constructed with an md5 hash. This makes it **essentially an
+A/A test** — which is not a flaw but the most valuable part: an A/A test is the standard way to validate
+that an experiment platform is correct.
+
+`06_ab_test.sql` follows three gates strictly:
+
+**Gate 1: SRM (Sample Ratio Mismatch) check.**
+A chi-square test first confirms the split ratio isn't imbalanced. If the split itself is broken, everything
+downstream is precise computation on wrong data.
+(Uses α=0.001 rather than 0.05: an SRM is usually a serious system bug, so prefer missing it over frequent false alarms.)
+
+**Gate 2: unit of analysis = unit of randomization.**
+Randomize by user, so you must aggregate to the user before comparing. Comparing by order lets heavy users
+contribute many rows, understating variance and manufacturing false significance.
+
+**Gate 3: A/A calibration.**
+Runs 20 A/A tests with different salts and counts false positives. The theoretical expectation is ~1
+(the 95% interval of Binomial(20, 0.05) is roughly 0–3). A false-positive rate within that range → the
+pipeline is correct.
+
+**Bonus: MDE sizing.**
+What a stakeholder really wants to know is usually not "is it significant" but "if there really were a 2%
+lift, could my current traffic detect it." The file computes the minimum detectable effect for GMV at the
+current sample size. Because GMV is heavy-tailed with a high coefficient of variation, the MDE is large —
+in practice I'd recommend winsorizing or switching to a lower-variance proxy metric.
+
+---
+
+## ⚡ Query optimization: three cases
+
+In `07_query_optimization.sql` each case has a **slow** and a **fast** version; running
+`EXPLAIN (ANALYZE, BUFFERS)` on each shows the plan difference. The point isn't "how many times faster" —
+it's **being able to explain why**:
+
+### Case 1: correlated subquery → window function
+The slow version ranks with a correlated subquery; the plan shows a `SubPlan` node with `loops` equal to the
+outer row count — direct evidence of the N+1 pattern (O(n²)). Switching to
+`row_number() OVER (PARTITION BY ...)` turns it into a single `WindowAgg` (`loops=1`). The key isn't "window
+functions are faster" — it's that **the repeated per-row scan was eliminated.**
+
+### Case 2: wrapping a column in a function kills the index
+`WHERE to_char(ts,'YYYY-MM') = '2018-03'` triggers a full table scan, because the index stores the value of
+`ts`, not of `to_char(ts)`. Rewriting it as the sargable range `ts >= '2018-03-01' AND ts < '2018-04-01'`
+lets the index be used (`Seq Scan` → `Index Scan`).
+
+> A silent bug along the way: `BETWEEN '2018-03-01' AND '2018-03-31'` misses every order after 00:00 on
+> March 31. A day lost per month. So time ranges always use `>=` with `<`.
+
+### Case 3: predicate pushdown
+The slow version joins all tables first and then filters; the intermediate result after the `Hash Join` is far
+larger than the final result — much of the join work is wasted. Pushing the filter before the join (shrinking
+the order set first with `CTE AS MATERIALIZED`) reduces the intermediate result by an order of magnitude.
+It also removes a completely unused `customers` join — the kind of "zombie join" that's very common in
+long-lived reporting SQL.
+
+> How I record an optimization: symptom → evidence (which node is the bottleneck) → root cause → fix →
+> result → **cost**. The last item matters most: `MATERIALIZED` blocks the planner from inlining, which can
+> be slower when the data distribution changes, so it needs periodic review. Being able to name the cost shows
+> you're weighing trade-offs, not reciting "20 rules of SQL optimization."
+
+---
+
+## 🚀 How to reproduce
 
 ```bash
-# 1. 下载数据（见 data/README.md）
+# 1. Download the data (see data/README.md)
 kaggle datasets download -d olistbr/brazilian-ecommerce -p data --unzip
 
-# 2. 起库
+# 2. Start the database
 docker compose up -d
 
-# 3. 建表 + 导入 + 建索引
+# 3. Create tables + load + build indexes
 docker compose exec -T db psql -U olist -d olist -f /sql/00_schema.sql
 docker compose exec -T db psql -U olist -d olist -f /sql/01_load.sql
 
-# 4. 依次跑分析
+# 4. Run the analyses in order
 for f in 02_data_quality 03_gmv_definitions 04_cohort_retention \
          05_funnel 06_ab_test 07_query_optimization; do
   docker compose exec -T db psql -U olist -d olist -f /sql/$f.sql
 done
 ```
 
-环境：PostgreSQL 16。所有 SQL 已在真实 Postgres 引擎上做过语法与逻辑验证（78 条语句，0 报错）。
+Environment: PostgreSQL 16. All SQL has been syntax- and logic-validated on a real Postgres engine
+(78 statements, 0 errors).
 
 ---
 
-## ⚠️ 本项目的局限
+## ⚠️ Limitations of this project
 
-主动写出局限，是因为知道自己方法的边界，比展示方法本身更重要。
+Stating limitations up front — because knowing the boundaries of your method matters more than showing the method.
 
-1. **无行为数据**。数据集只有订单，没有浏览/加购，所以做不了「访问→下单」的前半段漏斗，
-   转化率分析只覆盖了履约段。
-2. **无退款表**。口径 D（实收金额）在真实业务中还要再扣退款，实际差异会比本文更大。
-3. **时间跨度约 2 年**，长期留存（M12+）无法验证；且最后一个月数据不完整，已在查询中剔除。
-4. **A/B 部分是 A/A**。分组由哈希构造，无真实处理效应，因此只能验证分析管道的正确性，
-   不能验证任何业务假设。
-5. **正态近似**。GMV 是重尾分布，大样本下 z 检验可接受，但严谨做法应该用 bootstrap 置信区间。
-6. **未做多重比较校正**。同时看多个指标时，实际假阳性率高于 5%，应考虑 Bonferroni 或 FDR。
-7. **单机 Postgres**。10 万行的量级下，很多分布式场景的问题（数据倾斜、shuffle 成本）
-   在这里观察不到。
+1. **No behavioural data.** The dataset only has orders, no browsing/cart events, so the "visit → order"
+   front half of the funnel isn't possible; conversion analysis only covers the fulfilment segment.
+2. **No refunds table.** Definition D (cash collected) would additionally deduct refunds in a real business,
+   so the actual spread would be larger than shown here.
+3. **~2-year span.** Long-term retention (M12+) can't be verified; the final month is incomplete and is
+   excluded in the queries.
+4. **The A/B part is A/A.** Groups are hash-constructed with no real treatment effect, so it only validates
+   the correctness of the analysis pipeline, not any business hypothesis.
+5. **Normal approximation.** GMV is heavy-tailed; a z-test is acceptable at large sample sizes, but the
+   rigorous approach would use bootstrap confidence intervals.
+6. **No multiple-comparison correction.** Looking at several metrics at once, the real false-positive rate
+   exceeds 5%; Bonferroni or FDR should be considered.
+7. **Single-node Postgres.** At the ~100k-row scale, many distributed-system issues (data skew, shuffle cost)
+   simply aren't observable here.
 
 ---
 
-## 数据来源
+## Data source
 
-[Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)（Kaggle, CC BY-NC-SA 4.0）
+[Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce) (Kaggle, CC BY-NC-SA 4.0)

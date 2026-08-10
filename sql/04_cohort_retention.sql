@@ -1,27 +1,30 @@
 -- =====================================================================
--- 04_cohort_retention.sql — Cohort 留存分析
+-- 04_cohort_retention.sql — cohort retention analysis
 -- =====================================================================
--- 本文件的三个技术难点（都是面试常考点）：
+-- Three technical difficulties in this file (all common interview topics):
 --
---   难点 1：用错用户 ID → 留存率恒等于 0，且不报错
---   难点 2：没有活动的月份会从结果里消失 → 矩阵有洞，图画出来是断的
---   难点 3：cohort 的观察期长度不同 → 直接横向比较是错的
+--   Difficulty 1: use the wrong user ID → retention is identically 0, silently
+--   Difficulty 2: months with no activity vanish → holes in the matrix,
+--                 the plotted curve comes out broken
+--   Difficulty 3: cohorts have different observation lengths → comparing
+--                 them directly is wrong
 --
--- 前两个坑，90% 的人第一次写都会踩。
--- 第三个坑，能主动提出来的人非常少 —— 这是拉开差距的地方。
+-- The first two, 90% of people hit on their first attempt.
+-- The third, very few think to raise proactively — that's where you stand out.
 -- =====================================================================
 
 SET search_path TO raw, public;
 
 
 -- ---------------------------------------------------------------------
--- ⚠️ 难点 1 演示：用错 ID 的后果
+-- ⚠️ Difficulty 1 demo: the cost of the wrong ID
 -- ---------------------------------------------------------------------
--- 先跑这个，亲眼看看错误版本长什么样。这个对比放进 README 很有说服力。
+-- Run this first and see what the wrong version looks like. The contrast
+-- is persuasive in the README.
 
--- 错误版本：用 customer_id（订单级 ID）
+-- Wrong version: using customer_id (order-level ID)
 SELECT
-    '❌ 用 customer_id' AS version,
+    'WRONG: customer_id' AS version,
     count(*)                                        AS user_count,
     count(*) FILTER (WHERE order_cnt > 1)           AS repeat_users,
     round(100.0 * count(*) FILTER (WHERE order_cnt > 1) / count(*), 2)
@@ -35,9 +38,9 @@ FROM (
 
 UNION ALL
 
--- 正确版本：用 customer_unique_id（人级 ID）
+-- Correct version: using customer_unique_id (person-level ID)
 SELECT
-    '✅ 用 customer_unique_id',
+    'CORRECT: customer_unique_id',
     count(*),
     count(*) FILTER (WHERE order_cnt > 1),
     round(100.0 * count(*) FILTER (WHERE order_cnt > 1) / count(*), 2)
@@ -49,13 +52,14 @@ FROM (
     GROUP BY c.customer_unique_id
 ) t;
 
--- 错误版本的复购率会是 0.00%，因为每个 customer_id 只对应一单。
--- 这个 bug 不抛异常、不报警、SQL 语法完全正确 ——
--- 它只是安静地告诉你"我们平台没有回头客"，然后你就把这个结论汇报上去了。
+-- The wrong version's repeat rate is 0.00%, because each customer_id maps
+-- to exactly one order. This bug throws no exception, no warning, and the
+-- SQL is perfectly valid — it just quietly tells you "we have no returning
+-- customers," and you report that upward.
 
 
 -- ---------------------------------------------------------------------
--- 基础层：用户级订单事实表
+-- Base layer: user-level order facts
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE VIEW v_user_orders AS
 SELECT
@@ -66,15 +70,16 @@ SELECT
 FROM orders o
 JOIN customers c ON c.customer_id = o.customer_id
 WHERE o.order_status NOT IN ('canceled', 'unavailable');
--- 口径声明：这里排除了取消单，与 03 的口径 B 保持一致。
--- 口径必须跨文件一致，否则两份报告的用户数对不上，你会被问到哑口无言。
+-- Definition note: cancelled orders excluded here, consistent with
+-- definition B in 03. The definition must be consistent across files, or
+-- two reports' user counts won't match and you'll be caught flat-footed.
 
 
 -- ---------------------------------------------------------------------
--- Cohort 主查询（含难点 2、3 的处理）
+-- Cohort main query (handling difficulties 2 and 3)
 -- ---------------------------------------------------------------------
 WITH first_purchase AS (
-    -- 每个用户的首购月 = 他的 cohort
+    -- Each user's first-purchase month = their cohort
     SELECT
         user_id,
         min(order_month) AS cohort_month
@@ -82,11 +87,12 @@ WITH first_purchase AS (
     GROUP BY user_id
 ),
 activity AS (
-    -- 用户在每个 cohort 期的活跃情况
+    -- Each user's activity in each cohort period
     SELECT DISTINCT
         f.cohort_month,
         u.user_id,
-        -- 月份差：用 age + extract 而不是简单相减，避免跨年出错
+        -- Month difference: use age + extract, not plain subtraction, to
+        -- avoid year-boundary errors
         (extract(YEAR  FROM age(u.order_month, f.cohort_month)) * 12
        + extract(MONTH FROM age(u.order_month, f.cohort_month)))::int
             AS period_number
@@ -98,19 +104,22 @@ cohort_size AS (
     FROM first_purchase
     GROUP BY cohort_month
 ),
--- ⭐ 难点 2 + 难点 3 的解法：造 (cohort × period) 网格，但**每个 cohort
---    只生成到它自己的观察上限**，然后 LEFT JOIN 真实数据。
+-- ⭐ Fix for difficulties 2 + 3: build a (cohort × period) grid, but each
+--    cohort only generates up to ITS OWN observation ceiling, then LEFT
+--    JOIN the real data.
 --
---    这一步同时解决了两个问题：
---      - 中间没有活动的期数 → 格子存在，值为 0（真实的"这期没人回来"）
---      - 还没到时间的期数   → 格子根本不生成（而不是伪造一个 0）
+--    This single step solves two problems at once:
+--      - mid-series periods with no activity → the cell exists, value 0
+--        (a real "nobody came back this period")
+--      - periods that haven't happened yet   → the cell simply isn't
+--        generated (rather than fabricating a 0)
 --
---    很多人的写法是先生成一个统一的 0..N 网格再判断，
---    那样必须额外维护一个 is_observed 标记，容易漏判。
---    把上限做进 generate_series，未观察的格子从源头就不存在，更不容易错。
+--    Many people generate a uniform 0..N grid and then judge each cell,
+--    which needs an extra is_observed flag and is easy to get wrong.
+--    Baking the ceiling into generate_series means unobserved cells never
+--    exist in the first place — harder to get wrong.
 data_bounds AS (
-    -- 观察截止点。注意用 max(order_month) 而不是 now()：
-    -- 数据集是历史快照，用当前时间会凭空多出一大片空白期。
+    -- Observation cut-off, used to decide which cells haven't reached their time
     SELECT max(order_month) AS max_month
     FROM v_user_orders
 ),
@@ -119,7 +128,8 @@ grid AS (
         cs.cohort_month,
         p.period_number,
         cs.n_users AS cohort_users,
-        -- 该 cohort 总共能被观察到的期数（用于下游判断样本是否够）
+        -- Total number of periods this cohort can be observed for
+        -- (for downstream judgment of whether the sample is sufficient)
         (extract(YEAR  FROM age(b.max_month, cs.cohort_month)) * 12
        + extract(MONTH FROM age(b.max_month, cs.cohort_month)))::int
             AS max_observable_period
@@ -128,8 +138,8 @@ grid AS (
     CROSS JOIN LATERAL (
         SELECT generate_series(
             0,
-            -- ⭐ 上限按 cohort 各自计算：2018-07 的 cohort 只到 M1，
-            --    不会凭空出现 M2..M6 这些"假的 0 留存"
+            -- ⭐ ceiling computed per cohort: the 2018-07 cohort only reaches
+            --    M1, so no fake "M2..M6 zero retention" appears
             (extract(YEAR  FROM age(b.max_month, cs.cohort_month)) * 12
            + extract(MONTH FROM age(b.max_month, cs.cohort_month)))::int
         ) AS period_number
@@ -149,13 +159,14 @@ LEFT JOIN activity a
 GROUP BY g.cohort_month, g.cohort_users, g.period_number, g.max_observable_period
 ORDER BY g.cohort_month, g.period_number;
 
--- 校验这个网格是不是真的补全了：如果下面两个数相等，说明没有缺口。
---   期望格子数 = Σ (每个 cohort 的 max_observable_period + 1)
--- 把这个校验查询也放进 README，能体现"我不只是写了，我还验证了"。
+-- Sanity check that the grid is truly complete: if the two counts below are
+-- equal, there are no gaps.
+--   expected cells = Σ (each cohort's max_observable_period + 1)
+-- Putting this check in the README shows "I didn't just write it, I verified it."
 
 
 -- ---------------------------------------------------------------------
--- 透视成矩阵形式（方便直接截图/贴进 README）
+-- Pivot into matrix form (easy to screenshot / paste into the README)
 -- ---------------------------------------------------------------------
 WITH first_purchase AS (
     SELECT user_id, min(order_month) AS cohort_month
@@ -180,18 +191,18 @@ sized AS (
     SELECT
         cs.cohort_month,
         cs.n,
-        -- 该 cohort 最多能观察到第几期
+        -- highest period this cohort can be observed at
         (extract(YEAR  FROM age(b.max_month, cs.cohort_month)) * 12
        + extract(MONTH FROM age(b.max_month, cs.cohort_month)))::int AS max_p
     FROM cohort_size cs CROSS JOIN bounds b
 )
 SELECT
     to_char(s.cohort_month, 'YYYY-MM') AS cohort,
-    s.n                                AS "用户数",
-    s.max_p                            AS "可观察期数",
-    -- ⭐ 关键：期数 > max_p 的格子返回 NULL，而不是 0
-    -- 0 会被图表画成"留存归零"，形成一条假的断崖曲线；NULL 会被跳过。
-    -- 这个细节区分了"会写 SQL"和"知道下游图表会怎么解读我的输出"。
+    s.n                                AS users,
+    s.max_p                            AS observable_periods,
+    -- ⭐ Key: cells where period > max_p return NULL, not 0.
+    -- A 0 gets charted as "retention dropped to zero," a fake cliff; NULL is skipped.
+    -- This detail separates "can write SQL" from "knows how downstream charts read my output."
     CASE WHEN s.max_p >= 0 THEN round(100.0 * count(*) FILTER (WHERE a.p = 0) / s.n, 1) END AS "M0",
     CASE WHEN s.max_p >= 1 THEN round(100.0 * count(*) FILTER (WHERE a.p = 1) / s.n, 2) END AS "M1",
     CASE WHEN s.max_p >= 2 THEN round(100.0 * count(*) FILTER (WHERE a.p = 2) / s.n, 2) END AS "M2",
@@ -202,18 +213,20 @@ SELECT
 FROM sized s
 LEFT JOIN activity a ON a.cohort_month = s.cohort_month
 GROUP BY s.cohort_month, s.n, s.max_p
-HAVING s.n >= 50   -- 样本太小的 cohort 留存率噪声极大，不展示
+HAVING s.n >= 50   -- cohorts with tiny samples have very noisy retention; don't show
 ORDER BY s.cohort_month;
 
--- ⚠️ 矩阵右下角会是一片 NULL —— 那是正确的，不是漏算。
---    最近的 cohort 还没活到 M6，所以 M6 无值。
---    如果你的矩阵右下角是一片 0，那就是错的，且没人会提醒你。
+-- ⚠️ The bottom-right of the matrix is a block of NULLs — that's correct,
+--    not a miscalculation. The most recent cohorts haven't lived to M6, so
+--    M6 has no value. If your bottom-right is a block of 0s, it's wrong,
+--    and nobody will tell you.
 
 
 -- ---------------------------------------------------------------------
--- 补充：RFM 分群
+-- Bonus: RFM segmentation
 -- ---------------------------------------------------------------------
--- 留存讲的是"还在不在"，RFM 讲的是"值多少钱"。两个一起看才完整。
+-- Retention answers "are they still here"; RFM answers "how much are they
+-- worth." You need both.
 WITH snapshot AS (
     SELECT max(order_ts) AS as_of FROM v_user_orders
 ),
@@ -230,10 +243,10 @@ rfm_base AS (
 rfm_scored AS (
     SELECT
         *,
-        -- R 越小越好，所以倒序打分
+        -- Lower R is better, so score in descending order
         ntile(5) OVER (ORDER BY recency_days DESC) AS r_score,
-        -- F 绝大多数用户 = 1，ntile 会切得很难看，
-        -- 所以这里改用业务阈值而非等分位数。这个取舍值得在面试里讲。
+        -- Most users have F=1, so ntile would cut it awkwardly; use business
+        -- thresholds instead of quantiles. This trade-off is worth mentioning.
         CASE WHEN frequency >= 4 THEN 5
              WHEN frequency  = 3 THEN 4
              WHEN frequency  = 2 THEN 3
@@ -243,11 +256,11 @@ rfm_scored AS (
 )
 SELECT
     CASE
-        WHEN r_score >= 4 AND f_score >= 3 THEN '重要价值客户'
-        WHEN r_score >= 4 AND f_score <  3 THEN '新客/潜力客户'
-        WHEN r_score <  3 AND f_score >= 3 THEN '重要挽留客户'
-        WHEN r_score <  3 AND m_score >= 4 THEN '高价值流失客户'
-        ELSE '一般客户'
+        WHEN r_score >= 4 AND f_score >= 3 THEN 'Champions'
+        WHEN r_score >= 4 AND f_score <  3 THEN 'New / Promising'
+        WHEN r_score <  3 AND f_score >= 3 THEN 'At Risk (loyal)'
+        WHEN r_score <  3 AND m_score >= 4 THEN 'High-value Lapsed'
+        ELSE 'Regular'
     END                                    AS segment,
     count(*)                               AS users,
     round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS user_pct,
@@ -259,20 +272,19 @@ FROM rfm_scored
 GROUP BY 1
 ORDER BY total_value DESC;
 
--- 看 user_pct 和 value_pct 的对比 —— 如果 10% 的用户贡献了 40% 的价值，
--- 那就是一个可以直接给运营的行动建议。
+-- Compare user_pct with value_pct — if 10% of users drive 40% of value,
+-- that's an action you can hand straight to the ops team.
 
 
 -- =====================================================================
--- 📝 结论写在这里
+-- 📝 Conclusions
 -- =====================================================================
--- 1. 整体复购率：____%（用 customer_unique_id 口径）
--- 2. 次月留存（M1）中位数：____%
--- 3. 留存最好/最差的 cohort 分别是：______ / ______，
---    我的假设是：__________________
--- 4. RFM 显示 ___% 的用户贡献了 ___% 的 GMV
--- 5. 局限性：
---    - 数据集时间跨度仅约 2 年，长期留存无法验证
---    - 最近 N 个 cohort 未观察满，M4+ 数据不可用于横向比较
---    - 无法区分"流失"和"低频自然购买"（家具类目本就低频）
+-- 1. Overall repeat rate: ____% (customer_unique_id basis)
+-- 2. Median second-month retention (M1): ____%
+-- 3. Best/worst cohorts: ______ / ______, my hypothesis: __________________
+-- 4. RFM shows ___% of users drive ___% of GMV
+-- 5. Limitations:
+--    - dataset spans only ~2 years; long-term retention can't be verified
+--    - the most recent N cohorts are not fully observed; M4+ isn't usable for cross-comparison
+--    - can't distinguish "churn" from "naturally low-frequency purchasing" (furniture is inherently low-frequency)
 -- =====================================================================

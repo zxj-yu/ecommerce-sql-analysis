@@ -1,27 +1,28 @@
 -- =====================================================================
--- 02_data_quality.sql — 数据质量校验
+-- 02_data_quality.sql — data-quality validation
 -- =====================================================================
--- 为什么这是第一个分析文件，而不是最后一个？
+-- Why is this the FIRST analysis file, not the last?
 --
--- 因为「先算数、再发现数据有问题」是分析师最常见的返工来源。
--- 面试时说「我先花了半天摸清数据的坑」，比说「我做了个漂亮的图」
--- 更能体现职业习惯。
+-- Because "compute first, discover the data is broken later" is the most
+-- common source of rework for an analyst. Saying in an interview "I spent
+-- half a day understanding the data's traps first" says more about your
+-- working habits than any pretty chart.
 --
--- 本文件回答四个问题：
---   Q1 粒度对不对（有没有我以为唯一但其实不唯一的键）
---   Q2 关联完不完整（有没有孤儿记录）
---   Q3 时间逻辑对不对（有没有"签收早于下单"这种不可能事件）
---   Q4 金额对不对（明细金额和支付金额能不能对上）
+-- This file answers four questions:
+--   Q1 Is the grain right (any key I assumed unique but isn't)?
+--   Q2 Is the linkage complete (any orphan records)?
+--   Q3 Is the time logic right (any "delivered before ordered" impossibilities)?
+--   Q4 Do the amounts reconcile (line-item total vs payment total)?
 -- =====================================================================
 
 SET search_path TO raw, public;
 
 
 -- ---------------------------------------------------------------------
--- Q1. 粒度校验：哪些键其实不唯一？
+-- Q1. Grain check: which keys are actually not unique?
 -- ---------------------------------------------------------------------
--- 手法：对每个候选键做 count(*) vs count(distinct key) 的对比。
--- 如果不等，说明你以为的粒度是错的 —— 用它 join 会造成行数膨胀。
+-- Method: compare count(*) vs count(distinct key) for each candidate key.
+-- If they differ, your assumed grain is wrong — joining on it inflates rows.
 
 WITH grain_checks AS (
     SELECT 'customers.customer_id'      AS candidate_key,
@@ -60,23 +61,23 @@ SELECT
     distinct_keys,
     total_rows - distinct_keys AS dup_rows,
     CASE WHEN total_rows = distinct_keys
-         THEN '唯一 — 可安全用作 join key'
-         ELSE '不唯一 — 直接 join 会膨胀，必须先聚合或加限定条件'
+         THEN 'unique — safe to use as a join key'
+         ELSE 'NOT unique — a direct join inflates rows; aggregate or add a predicate first'
     END AS verdict
 FROM grain_checks
 ORDER BY dup_rows DESC;
 
--- 预期发现：
---   customer_unique_id 的 distinct 数 < 行数 → 有回头客（这是好事，
---       但也说明：算「用户数」时用 customer_id 会高估）
---   review_id 不唯一 → 同一条评价关联了多个订单
---   geolocation zip 前缀严重不唯一 → 千万别直接 join
+-- Expected findings:
+--   customer_unique_id distinct < row count → there are repeat customers
+--       (good news, but also: counting "users" by customer_id overstates)
+--   review_id not unique → one review tied to multiple orders
+--   geolocation zip prefix badly non-unique → never join it directly
 
 
 -- ---------------------------------------------------------------------
--- Q1b. customer_id 陷阱的量化
+-- Q1b. Quantifying the customer_id trap
 -- ---------------------------------------------------------------------
--- 这是整个数据集最值钱的一个发现，一定要写进 README。
+-- The single most valuable finding in this dataset — put it in the README.
 
 SELECT
     count(*)                                              AS customer_id_count,
@@ -85,34 +86,34 @@ SELECT
           / count(*), 2)                                  AS inflation_pct
 FROM customers;
 
--- 解读：如果你用 customer_id 当用户数，会高估 inflation_pct 个百分点。
--- 更严重的是：用 customer_id 做留存分析，复购率会恒等于 0，
--- 因为每个人下第二单时拿到的是一个全新的 ID。
--- 这个 bug 不会报错，只会安静地给你一个错误结论。
+-- Reading: use customer_id as the user count and you overstate by inflation_pct.
+-- Worse: run retention on customer_id and the repeat rate is identically 0,
+-- because every person gets a brand-new ID on their second order.
+-- This bug throws no error — it just quietly hands you a wrong conclusion.
 
 
 -- ---------------------------------------------------------------------
--- Q2. 关联完整性：孤儿记录
+-- Q2. Referential integrity: orphan records
 -- ---------------------------------------------------------------------
--- 用 NOT EXISTS 而不是 NOT IN：
--- NOT IN 遇到子查询里有 NULL 时会返回空集，是经典静默 bug。
+-- Use NOT EXISTS, not NOT IN: if the subquery contains a NULL, NOT IN
+-- returns an empty set — a classic silent bug.
 
-SELECT '订单无对应客户'      AS issue, count(*) AS n
+SELECT 'orders with no customer'   AS issue, count(*) AS n
 FROM orders o
 WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.customer_id = o.customer_id)
 
 UNION ALL
-SELECT '订单无商品明细', count(*)
+SELECT 'orders with no line items', count(*)
 FROM orders o
 WHERE NOT EXISTS (SELECT 1 FROM order_items i WHERE i.order_id = o.order_id)
 
 UNION ALL
-SELECT '订单无支付记录', count(*)
+SELECT 'orders with no payment', count(*)
 FROM orders o
 WHERE NOT EXISTS (SELECT 1 FROM order_payments p WHERE p.order_id = o.order_id)
 
 UNION ALL
-SELECT '商品品类无翻译', count(*)
+SELECT 'products with no category translation', count(*)
 FROM products p
 WHERE p.product_category_name IS NOT NULL
   AND NOT EXISTS (
@@ -120,9 +121,9 @@ WHERE p.product_category_name IS NOT NULL
       WHERE t.product_category_name = p.product_category_name
   );
 
--- 关键判断：「订单无商品明细」的那些订单，状态是什么？
--- 如果全是 canceled/unavailable，那是合理的业务现象，不是数据问题。
--- 分不清这两者，是初级和资深的差别。
+-- Key judgment: for the orders with no line items, what is their status?
+-- If they're all canceled/unavailable, that's a reasonable business fact,
+-- not a data problem. Telling those two apart is the analyst's job.
 
 SELECT
     o.order_status,
@@ -134,10 +135,10 @@ ORDER BY orders_without_items DESC;
 
 
 -- ---------------------------------------------------------------------
--- Q3. 时间逻辑校验
+-- Q3. Time-logic validation
 -- ---------------------------------------------------------------------
--- 业务上，时间戳必须满足：下单 ≤ 支付 ≤ 发货 ≤ 签收
--- 任何违反都是数据问题（或系统时钟问题），会直接污染时长类指标。
+-- Business rule: purchase <= approved <= shipped <= delivered.
+-- Any violation is a data (or system-clock) problem that pollutes duration metrics.
 
 SELECT
     count(*) FILTER (WHERE order_approved_at < order_purchase_timestamp)
@@ -150,7 +151,7 @@ SELECT
         AS delivered_before_purchase
 FROM orders;
 
--- 各时间戳的缺失率 —— 缺失模式本身是业务信号
+-- Null rate of each timestamp — the missingness pattern is a business signal
 SELECT
     order_status,
     count(*) AS n,
@@ -164,17 +165,17 @@ FROM orders
 GROUP BY order_status
 ORDER BY n DESC;
 
--- 注意看 status='delivered' 那一行的 pct_null_delivered。
--- 如果它不是 0，说明「状态字段」和「时间戳」互相矛盾 ——
--- 那你在漏斗分析里到底信哪个？这个取舍必须在 README 里说明。
+-- Look at pct_null_delivered on the status='delivered' row. If it isn't 0,
+-- the status field and the timestamps contradict each other — so which do
+-- you trust in the funnel analysis? That trade-off must be stated in the README.
 
 
 -- ---------------------------------------------------------------------
--- Q4. 金额一致性：明细 vs 支付
+-- Q4. Amount consistency: line items vs payments
 -- ---------------------------------------------------------------------
--- 两个来源算出来的订单金额应该相等。不等的部分，是优惠券。
--- 注意这里必须先各自聚合到订单粒度再 join，
--- 否则 order_items（多行）× order_payments（多行）会笛卡尔膨胀。
+-- The order amount from the two sources should match. The difference is vouchers.
+-- Aggregate each to order grain BEFORE joining, or order_items (many rows) x
+-- order_payments (many rows) causes a Cartesian blow-up.
 
 WITH items_amt AS (
     SELECT order_id,
@@ -203,7 +204,8 @@ SELECT
 FROM items_amt i
 JOIN pay_amt   p USING (order_id);
 
--- 差额的分布长什么样？看看差额最大的 10 单，通常能定位到具体原因。
+-- What does the difference look like? Inspect the 10 largest gaps — they
+-- usually point straight to the cause.
 WITH items_amt AS (
     SELECT order_id, sum(price + freight_value) AS item_total
     FROM order_items GROUP BY order_id
@@ -230,17 +232,17 @@ LIMIT 10;
 
 
 -- =====================================================================
--- 📝 结论写在这里（面试前务必填完）
+-- 📝 Conclusions (fill in before interviews)
 -- =====================================================================
--- 发现 1：__________________________________
---   影响：______________________________
---   我的处理：__________________________
+-- Finding 1: __________________________________
+--   Impact:  ______________________________
+--   Handling:__________________________
 --
--- 发现 2：__________________________________
---   影响：______________________________
---   我的处理：__________________________
+-- Finding 2: __________________________________
+--   Impact:  ______________________________
+--   Handling:__________________________
 --
--- 发现 3：__________________________________
---   影响：______________________________
---   我的处理：__________________________
+-- Finding 3: __________________________________
+--   Impact:  ______________________________
+--   Handling:__________________________
 -- =====================================================================

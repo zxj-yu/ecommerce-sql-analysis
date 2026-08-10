@@ -1,17 +1,19 @@
 -- =====================================================================
--- 07_query_optimization.sql — 查询优化：三个真实案例
+-- 07_query_optimization.sql — query optimization: three real cases
 -- =====================================================================
--- 使用方法：每个案例都有【慢版本】和【快版本】。
--- 依次执行 EXPLAIN (ANALYZE, BUFFERS)，把两次的输出截图存进 docs/。
+-- How to use: each case has a [SLOW] and a [FAST] version. Run
+-- EXPLAIN (ANALYZE, BUFFERS) on each and save the before/after output as
+-- screenshots in docs/.
 --
--- ⚠️ 做实验前必须先跑：
+-- ⚠️ Before experimenting, always run:
 --     ANALYZE;
---   统计信息过期的话，优化器还在用错误的行数估计做决策，
---   你观察到的一切执行计划差异都可能是假的。
+--   With stale statistics, the planner makes decisions on wrong row
+--   estimates and every plan difference you observe may be fake.
 --
--- ⚠️ 每次测量前清一下缓存影响，或者连续跑 3 次取稳定值。
---   第一次跑是冷缓存，第二次是热缓存，差 10 倍很正常，
---   拿冷热对比去说"我优化了 10 倍"会被面试官当场戳穿。
+-- ⚠️ Before each measurement, mitigate cache effects, or run 3 times and
+--   take the stable value. The first run is cold cache, the second is warm;
+--   a 10x difference is normal. Claiming "I optimized 10x" from a cold-vs-warm
+--   comparison will be exposed on the spot.
 -- =====================================================================
 
 SET search_path TO raw, public;
@@ -19,13 +21,13 @@ SET search_path TO raw, public;
 
 
 -- ═════════════════════════════════════════════════════════════════════
--- 案例 1：相关子查询 → 窗口函数
+-- Case 1: correlated subquery → window function
 -- ═════════════════════════════════════════════════════════════════════
--- 业务问题：找出每个品类里客单价最高的 3 个卖家。
+-- Business question: find the top 3 sellers by average price in each category.
 --
--- 【慢版本】用相关子查询做排名。
--- 问题：外层每一行都要触发一次内层查询（N+1 模式），
---       复杂度 O(n²)。数据量翻倍，耗时翻四倍。
+-- [SLOW] ranks with a correlated subquery.
+-- Problem: every outer row triggers the inner query (N+1 pattern),
+--          complexity O(n²). Double the data, quadruple the time.
 
 EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
 WITH seller_cat AS (
@@ -41,7 +43,7 @@ WITH seller_cat AS (
 SELECT s.category, s.seller_id, s.avg_price
 FROM seller_cat s
 WHERE (
-    -- 🐌 对每一行都重新扫一遍同品类的所有卖家
+    -- 🐌 rescans all sellers in the same category for every row
     SELECT count(*)
     FROM seller_cat s2
     WHERE s2.category  = s.category
@@ -50,8 +52,8 @@ WHERE (
 ORDER BY s.category, s.avg_price DESC;
 
 
--- 【快版本】用窗口函数，一次扫描完成排名。
--- 复杂度 O(n log n)（排序主导），且只扫一遍基表。
+-- [FAST] window function, ranking in a single pass.
+-- Complexity O(n log n) (sort-dominated), and scans the base table once.
 
 EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
 WITH seller_cat AS (
@@ -67,7 +69,7 @@ WITH seller_cat AS (
 ranked AS (
     SELECT
         *,
-        -- ⚡ 一次 window 计算搞定所有分组的排名
+        -- ⚡ one window computation ranks every group
         row_number() OVER (PARTITION BY category ORDER BY avg_price DESC) AS rn
     FROM seller_cat
 )
@@ -76,61 +78,62 @@ FROM ranked
 WHERE rn <= 3
 ORDER BY category, avg_price DESC;
 
--- 📌 讲这个案例时要说清楚的因果链：
--- "执行计划里，慢版本出现了 SubPlan 节点，loops 数等于外层行数 ——
---   这就是 N+1 的直接证据。窗口函数版本变成了单次 WindowAgg，
---   loops=1。执行时间从 X ms 降到 Y ms。
---   关键不是'窗口函数更快'，而是'消除了每行触发的重复扫描'。"
+-- 📌 The causal chain to make clear when discussing this:
+-- "In the plan, the slow version has a SubPlan node with loops = the outer
+--  row count — direct evidence of N+1. The window-function version becomes
+--  a single WindowAgg, loops=1. Runtime drops from X ms to Y ms. The point
+--  isn't 'window functions are faster' but 'the repeated per-row scan was eliminated.'"
 
 
 -- ═════════════════════════════════════════════════════════════════════
--- 案例 2：函数包裹列 → 索引失效
+-- Case 2: wrapping a column in a function kills the index
 -- ═════════════════════════════════════════════════════════════════════
--- 业务问题：统计 2018 年 3 月的订单数。
+-- Business question: count orders in March 2018.
 --
--- 【慢版本】在索引列上套函数。
--- 索引存的是 order_purchase_timestamp 的值，不是 to_char(...) 的值，
--- 所以 B-tree 无法用于定位 —— 只能全表扫描。
+-- [SLOW] wraps a function around the indexed column.
+-- The index stores the value of order_purchase_timestamp, not of
+-- to_char(...), so the B-tree can't locate — full table scan only.
 
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT count(*)
 FROM orders
-WHERE to_char(order_purchase_timestamp, 'YYYY-MM') = '2018-03';   -- 🐌 索引失效
+WHERE to_char(order_purchase_timestamp, 'YYYY-MM') = '2018-03';   -- 🐌 index dead
 
--- 同样的问题，另一种常见写法
+-- Same problem, another common form
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT count(*)
 FROM orders
 WHERE date_trunc('month', order_purchase_timestamp) = '2018-03-01';  -- 🐌
 
 
--- 【快版本】改写成范围条件（sargable），让索引能用上。
+-- [FAST] rewrite as a range (sargable) condition so the index can be used.
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT count(*)
 FROM orders
 WHERE order_purchase_timestamp >= '2018-03-01'
   AND order_purchase_timestamp <  '2018-04-01';                   -- ⚡ Index Scan
 
--- 注意边界写法：用 >= 和 < 而不是 BETWEEN。
--- BETWEEN '2018-03-01' AND '2018-03-31' 会漏掉 3 月 31 日当天
--- 00:00:00 之后的所有订单 —— 这是个静默的数据丢失 bug，
--- 一个月少算一天，年化下来能差 3%。
+-- Note the boundary style: use >= and < rather than BETWEEN.
+-- BETWEEN '2018-03-01' AND '2018-03-31' misses every order after 00:00 on
+-- March 31 — a silent data-loss bug. A day lost per month, ~3% annualized.
 
--- 【方案三】如果业务上确实必须按 date_trunc 查，
--- 可以建表达式索引。但要权衡：多一个索引 = 多一份写入成本和存储。
+-- [Option 3] If the business truly must query by date_trunc, build an
+-- expression index. But weigh it: another index = more write cost and storage.
 -- CREATE INDEX idx_orders_month
 --     ON orders (date_trunc('month', order_purchase_timestamp));
 
 
 -- ═════════════════════════════════════════════════════════════════════
--- 案例 3：join 后过滤 → 过滤后 join（谓词下推）
+-- Case 3: filter after join → filter before join (predicate pushdown)
 -- ═════════════════════════════════════════════════════════════════════
--- 业务问题：2018 年 Q1、已签收订单的品类 GMV。
+-- Business question: category GMV for delivered orders in Q1 2018.
 --
--- 【慢版本】先把所有表 join 起来，再过滤。
--- 中间结果集有 11 万行，join 完再扔掉 90%，白做了大量工作。
--- （现代优化器有时能自动下推，有时不能 —— 尤其是遇到 OUTER JOIN、
---   或过滤条件涉及多表时。不要指望它总能救你。）
+-- [SLOW] joins all tables first, then filters.
+-- The intermediate result has 110k rows; 90% is discarded after the join —
+-- wasted work.
+-- (Modern planners sometimes push this down automatically, sometimes not —
+--  especially with OUTER JOINs or when the filter spans multiple tables.
+--  Don't count on it to save you.)
 
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT
@@ -149,14 +152,15 @@ ORDER BY gmv DESC
 LIMIT 10;
 
 
--- 【快版本】先在 CTE 里把订单集缩小，再 join 明细。
--- 另外：customers 表在这个查询里根本没被用到（既不在 SELECT 也不在 WHERE），
--- 它是历史遗留的多余 join —— 这类"僵尸 join"在真实代码库里极其常见。
+-- [FAST] shrink the order set in a CTE first, then join line items.
+-- Also: the customers table is never used in this query (not in SELECT or
+-- WHERE) — a leftover redundant join. Such "zombie joins" are extremely
+-- common in real codebases.
 
 EXPLAIN (ANALYZE, BUFFERS)
 WITH target_orders AS MATERIALIZED (
-    -- MATERIALIZED 强制先算出这个小结果集，
-    -- 防止优化器把 CTE 内联回去、退化成慢版本的形态
+    -- MATERIALIZED forces this small result set to compute first,
+    -- preventing the planner from inlining the CTE back into the slow shape
     SELECT order_id
     FROM orders
     WHERE order_status = 'delivered'
@@ -174,38 +178,40 @@ GROUP BY 1
 ORDER BY gmv DESC
 LIMIT 10;
 
--- 📌 这个案例的讲法：
--- "我先看 EXPLAIN 里各节点的 actual rows。慢版本在 Hash Join 之后
---   还有 11 万行，过滤之后只剩 1 万行 —— 说明 90% 的 join 工作是浪费的。
---   把过滤下推到 join 之前，中间结果集缩小一个数量级。
---   另外我删掉了一个完全没用到的 customers join，
---   这种冗余 join 在长期迭代的报表 SQL 里非常常见。"
+-- 📌 How to present this case:
+-- "I look at actual rows on each plan node. The slow version still has 110k
+--  rows after the Hash Join, dropping to 10k after the filter — so 90% of the
+--  join work is wasted. Pushing the filter before the join shrinks the
+--  intermediate result by an order of magnitude. I also removed an unused
+--  customers join — the kind of redundant join that's very common in
+--  long-lived reporting SQL."
 
 
 -- ═════════════════════════════════════════════════════════════════════
--- 附：优化实验的记录模板
+-- Appendix: a template for recording optimization experiments
 -- ═════════════════════════════════════════════════════════════════════
--- 只报"从 X 秒到 Y 秒"是不够的，面试官会追问"为什么"。
--- 每个案例按这个结构记录，你就能扛住追问：
+-- Reporting only "from X s to Y s" isn't enough; the interviewer will ask
+-- "why." Record each case with this structure and you can withstand follow-ups:
 --
---   1. 现象     ：哪个查询慢，慢到什么程度
---   2. 证据     ：EXPLAIN 里的哪个节点是瓶颈（看 actual time 和 rows）
---   3. 归因     ：为什么会这样（N+1 / 索引失效 / 中间集过大 / 估算偏差）
---   4. 方案     ：怎么改，以及为什么这么改能解决第 3 点
---   5. 结果     ：前后耗时、扫描块数（BUFFERS）的对比
---   6. 代价     ：这个优化牺牲了什么（可读性？写入性能？存储？）
+--   1. Symptom   : which query is slow, and how slow
+--   2. Evidence  : which node is the bottleneck (look at actual time and rows)
+--   3. Root cause: why (N+1 / dead index / oversized intermediate / bad estimate)
+--   4. Fix       : what to change, and why it addresses point 3
+--   5. Result    : before/after time, scanned blocks (BUFFERS)
+--   6. Cost      : what this optimization sacrificed (readability? write perf? storage?)
 --
--- 第 6 点最加分。没有代价的优化很少见，能说出代价说明你真的在权衡，
--- 而不是背了几条"SQL 优化 20 条军规"。
+-- Point 6 scores most. Optimizations without a cost are rare; naming the cost
+-- shows you're genuinely weighing trade-offs, not reciting "20 rules of SQL optimization."
 --
 -- ---------------------------------------------------------------------
--- 有用的诊断查询
+-- Useful diagnostic queries
 -- ---------------------------------------------------------------------
 
--- 看优化器的行数估计准不准（估计和实际差 10 倍以上，说明统计信息有问题）
--- 在 EXPLAIN ANALYZE 输出里对比 rows=... 和 actual rows=...
+-- Check whether the planner's row estimates are accurate (estimate vs actual
+-- off by 10x+ means the statistics have a problem).
+-- In the EXPLAIN ANALYZE output, compare rows=... with actual rows=...
 
--- 看索引有没有被真正用上
+-- Check whether indexes are actually used
 SELECT
     schemaname,
     relname       AS table_name,
@@ -213,13 +219,13 @@ SELECT
     idx_scan      AS times_used,
     pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
     CASE WHEN idx_scan = 0
-         THEN '⚠️ 从未被使用 — 考虑删除'
+         THEN 'never used — consider dropping'
          ELSE '' END AS note
 FROM pg_stat_user_indexes
 WHERE schemaname = 'raw'
 ORDER BY idx_scan ASC, pg_relation_size(indexrelid) DESC;
 
--- 看表和索引的空间占用
+-- Check table and index space usage
 SELECT
     relname AS object,
     pg_size_pretty(pg_total_relation_size(relid))   AS total_size,
@@ -234,17 +240,17 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 
 -- =====================================================================
--- 📝 结论写在这里
+-- 📝 Conclusions
 -- =====================================================================
--- 案例 1（相关子查询→窗口函数）：___ ms → ___ ms，提升 ___ 倍
---   瓶颈节点：___________  归因：___________
+-- Case 1 (correlated subquery → window fn): ___ ms → ___ ms, ___x faster
+--   bottleneck node: ___________  root cause: ___________
 --
--- 案例 2（索引失效）：___ ms → ___ ms
---   计划变化：Seq Scan → ___________
---   扫描块数：___ → ___
+-- Case 2 (dead index): ___ ms → ___ ms
+--   plan change: Seq Scan → ___________
+--   scanned blocks: ___ → ___
 --
--- 案例 3（谓词下推）：___ ms → ___ ms
---   中间结果集：___ 行 → ___ 行
+-- Case 3 (predicate pushdown): ___ ms → ___ ms
+--   intermediate result: ___ rows → ___ rows
 --
--- 我删除的无用索引：___________，理由：___________
+-- Unused index I removed: ___________, because: ___________
 -- =====================================================================

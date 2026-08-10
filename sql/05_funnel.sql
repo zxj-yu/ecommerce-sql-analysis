@@ -1,25 +1,29 @@
 -- =====================================================================
--- 05_funnel.sql — 订单履约漏斗（带时间窗约束）
+-- 05_funnel.sql — order fulfilment funnel (with time-window constraints)
 -- =====================================================================
--- 漏斗：下单 → 支付通过 → 交付物流 → 客户签收
+-- Funnel: purchase → payment approved → handed to carrier → delivered
 --
--- 面试常问："漏斗不就是几个 count 吗，有什么难的？"
--- 难点在这三个地方：
+-- Common interview challenge: "isn't a funnel just a few counts?"
+-- The difficulty is in three places:
 --
---   难点 1：状态字段和时间戳互相矛盾时，信哪个？
---   难点 2：还在途中的订单，不是流失。怎么区分"未完成"和"已失败"？
---   难点 3：漏斗要不要加时间窗？（"7 天内签收"vs"最终签收"是两个指标）
+--   Difficulty 1: when status and timestamps contradict, which do you trust?
+--   Difficulty 2: an order still in transit isn't churn. How do you tell
+--                 "not yet complete" from "failed"?
+--   Difficulty 3: should the funnel have a time window? ("delivered within
+--                 7 days" vs "eventually delivered" are two different metrics)
 --
--- 会做"无条件漏斗"的人很多，会主动处理右删失（right censoring）的人很少。
+-- Many can build an unconditional funnel; few proactively handle
+-- right-censoring — that's where you pull ahead.
 -- =====================================================================
 
 SET search_path TO raw, public;
 
 
 -- ---------------------------------------------------------------------
--- 难点 1 的实证：状态 vs 时间戳的矛盾
+-- Difficulty 1 evidence: status vs timestamp contradiction
 -- ---------------------------------------------------------------------
--- 先量化矛盾有多严重，再决定信哪个。不量化就选，是拍脑袋。
+-- Quantify how bad the contradiction is before deciding which to trust.
+-- Choosing without quantifying is guessing.
 
 SELECT
     order_status,
@@ -31,24 +35,26 @@ SELECT
     CASE
         WHEN order_status = 'delivered'
          AND count(*) FILTER (WHERE order_delivered_customer_date IS NULL) > 0
-        THEN '⚠️ 状态说已送达，但没有签收时间'
+        THEN 'status=delivered but no delivery timestamp'
         WHEN order_status <> 'delivered'
          AND count(*) FILTER (WHERE order_delivered_customer_date IS NOT NULL) > 0
-        THEN '⚠️ 状态说未送达，但有签收时间'
+        THEN 'status<>delivered but has delivery timestamp'
         ELSE 'OK'
     END AS conflict
 FROM orders
 GROUP BY order_status
 ORDER BY n DESC;
 
--- 我的决策：**以时间戳为准**。
--- 理由：状态字段是可被人工修改的运营态字段，时间戳是系统事件的产物。
--- 但这个决策要写进 README，因为换个人可能会做相反的选择，
--- 两份报告的"签收率"就会对不上 —— 这正是口径文档存在的意义。
+-- My decision: **trust the timestamp**.
+-- Reason: status is an operational field that can be edited by hand; the
+-- timestamp is the product of a system event. But this decision must go in
+-- the README, because someone else could choose the opposite, and the two
+-- reports' "delivery rate" would then disagree — which is exactly what a
+-- metric-definition document is for.
 
 
 -- ---------------------------------------------------------------------
--- 漏斗主体：无时间窗版本（"最终转化"）
+-- Funnel body: no-time-window version ("eventual conversion")
 -- ---------------------------------------------------------------------
 WITH base AS (
     SELECT
@@ -60,50 +66,52 @@ WITH base AS (
         order_delivered_customer_date AS t_delivered,
         order_estimated_delivery_date AS t_promised
     FROM orders
-    -- 剔除数据集头尾不完整的月份，避免尾部订单被误判为"未完成"
+    -- Exclude the dataset's incomplete first/last months so tail orders
+    -- aren't misread as "not complete"
     WHERE order_purchase_timestamp >= '2017-01-01'
       AND order_purchase_timestamp <  '2018-08-01'
 ),
 flags AS (
     SELECT
         *,
-        -- 每一步都要求前一步已完成（时间戳单调），
-        -- 否则会出现"没支付却已签收"这种漏斗逻辑漏洞
+        -- Each step requires the previous to be complete (monotonic
+        -- timestamps), otherwise you get "delivered but never paid" holes
         (t_approved  IS NOT NULL AND t_approved  >= t_purchase) AS did_approve,
         (t_carrier   IS NOT NULL AND t_carrier   >= t_purchase) AS did_ship,
         (t_delivered IS NOT NULL AND t_delivered >= t_purchase) AS did_deliver
     FROM base
 ),
 funnel AS (
-    SELECT 1 AS step_no, '① 下单'     AS step, count(*) AS users FROM flags
+    SELECT 1 AS step_no, '1. purchased'      AS step, count(*) AS users FROM flags
     UNION ALL
-    SELECT 2, '② 支付通过', count(*) FROM flags WHERE did_approve
+    SELECT 2, '2. payment approved', count(*) FROM flags WHERE did_approve
     UNION ALL
-    SELECT 3, '③ 交付物流', count(*) FROM flags WHERE did_approve AND did_ship
+    SELECT 3, '3. handed to carrier', count(*) FROM flags WHERE did_approve AND did_ship
     UNION ALL
-    SELECT 4, '④ 客户签收', count(*) FROM flags WHERE did_approve AND did_ship AND did_deliver
+    SELECT 4, '4. delivered', count(*) FROM flags WHERE did_approve AND did_ship AND did_deliver
 )
 SELECT
     step,
     users,
-    -- 相对上一步的转化率
+    -- conversion vs the previous step
     round(100.0 * users / NULLIF(lag(users) OVER (ORDER BY step_no), 0), 2)
         AS step_conv_pct,
-    -- 相对首步的整体转化率
+    -- overall conversion vs the first step
     round(100.0 * users / first_value(users) OVER (ORDER BY step_no), 2)
         AS overall_conv_pct,
-    -- 本步流失人数
+    -- drop-off at this step
     lag(users) OVER (ORDER BY step_no) - users AS dropped
 FROM funnel
 ORDER BY step_no;
 
 
 -- ---------------------------------------------------------------------
--- ⭐ 难点 3：带时间窗的漏斗
+-- ⭐ Difficulty 3: time-windowed funnel
 -- ---------------------------------------------------------------------
--- "最终签收率 96%" 和 "15 天内签收率 62%" 是完全不同的业务故事。
--- 前者说明履约最终能完成，后者说明用户体验很差。
--- 只报前者，等于掩盖问题。
+-- "96% eventually delivered" and "62% delivered within 15 days" are
+-- completely different business stories. The former says fulfilment can
+-- complete; the latter says the customer experience is poor. Reporting only
+-- the former hides the problem.
 
 WITH base AS (
     SELECT
@@ -120,35 +128,37 @@ windows AS (
     SELECT w AS window_days FROM (VALUES (1), (3), (7), (15), (30), (60)) AS t(w)
 )
 SELECT
-    w.window_days AS "时间窗(天)",
-    count(*)      AS "订单数",
+    w.window_days AS window_days,
+    count(*)      AS orders,
     round(100.0 * count(*) FILTER (
         WHERE b.t_approved IS NOT NULL
           AND b.t_approved <= b.t_purchase + (w.window_days || ' day')::interval
-    ) / count(*), 2) AS "支付通过率%",
+    ) / count(*), 2) AS payment_approved_pct,
     round(100.0 * count(*) FILTER (
         WHERE b.t_carrier IS NOT NULL
           AND b.t_carrier <= b.t_purchase + (w.window_days || ' day')::interval
-    ) / count(*), 2) AS "发货率%",
+    ) / count(*), 2) AS shipped_pct,
     round(100.0 * count(*) FILTER (
         WHERE b.t_delivered IS NOT NULL
           AND b.t_delivered <= b.t_purchase + (w.window_days || ' day')::interval
-    ) / count(*), 2) AS "签收率%"
+    ) / count(*), 2) AS delivered_pct
 FROM base b
 CROSS JOIN windows w
 GROUP BY w.window_days
 ORDER BY w.window_days;
 
--- 👉 这张表放进 README，配一句话：
---    "最终签收率 X%，但 7 天内签收率只有 Y% —— 履约最终能完成，
---      但用户平均要等 Z 天。这是一个体验问题，不是履约能力问题。"
+-- 👉 Put this table in the README with one line:
+--    "Final delivery rate X%, but 7-day delivery rate only Y% — fulfilment
+--     completes, but customers wait Z days on average. An experience
+--     problem, not a capacity problem."
 
 
 -- ---------------------------------------------------------------------
--- 各环节耗时分布
+-- Duration distribution of each stage
 -- ---------------------------------------------------------------------
--- 只看均值会被极端值带偏，必须看分位数。
--- p50 讲典型体验，p95 讲最差体验 —— 后者才是投诉的来源。
+-- Looking only at the mean gets skewed by outliers; you must look at
+-- percentiles. p50 is the typical experience, p95 is the worst experience —
+-- and the worst is where complaints come from.
 
 WITH durations AS (
     SELECT
@@ -166,56 +176,58 @@ WITH durations AS (
     WHERE order_delivered_customer_date IS NOT NULL
       AND order_approved_at            IS NOT NULL
       AND order_delivered_carrier_date IS NOT NULL
-      -- 剔除时间戳倒挂的脏数据（02 里已量化过）
+      -- Exclude timestamp-inversion dirty data (quantified in 02)
       AND order_approved_at            >= order_purchase_timestamp
       AND order_delivered_carrier_date >= order_approved_at
       AND order_delivered_customer_date>= order_delivered_carrier_date
 )
 SELECT
-    '支付耗时(小时)' AS stage,
+    'payment (hours)' AS stage,
     round(percentile_cont(0.50) WITHIN GROUP (ORDER BY h_to_approve)::numeric, 2) AS p50,
     round(percentile_cont(0.90) WITHIN GROUP (ORDER BY h_to_approve)::numeric, 2) AS p90,
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY h_to_approve)::numeric, 2) AS p95,
     round(avg(h_to_approve)::numeric, 2)                                          AS mean
 FROM durations
 UNION ALL
-SELECT '备货发货(天)',
+SELECT 'handling→ship (days)',
     round(percentile_cont(0.50) WITHIN GROUP (ORDER BY d_to_ship)::numeric, 2),
     round(percentile_cont(0.90) WITHIN GROUP (ORDER BY d_to_ship)::numeric, 2),
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY d_to_ship)::numeric, 2),
     round(avg(d_to_ship)::numeric, 2)
 FROM durations
 UNION ALL
-SELECT '物流在途(天)',
+SELECT 'in transit (days)',
     round(percentile_cont(0.50) WITHIN GROUP (ORDER BY d_in_transit)::numeric, 2),
     round(percentile_cont(0.90) WITHIN GROUP (ORDER BY d_in_transit)::numeric, 2),
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY d_in_transit)::numeric, 2),
     round(avg(d_in_transit)::numeric, 2)
 FROM durations
 UNION ALL
-SELECT '端到端(天)',
+SELECT 'end-to-end (days)',
     round(percentile_cont(0.50) WITHIN GROUP (ORDER BY d_total)::numeric, 2),
     round(percentile_cont(0.90) WITHIN GROUP (ORDER BY d_total)::numeric, 2),
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY d_total)::numeric, 2),
     round(avg(d_total)::numeric, 2)
 FROM durations
 UNION ALL
-SELECT '相对承诺(天,负=提前)',
+SELECT 'vs promise (days, neg=early)',
     round(percentile_cont(0.50) WITHIN GROUP (ORDER BY d_vs_promise)::numeric, 2),
     round(percentile_cont(0.90) WITHIN GROUP (ORDER BY d_vs_promise)::numeric, 2),
     round(percentile_cont(0.95) WITHIN GROUP (ORDER BY d_vs_promise)::numeric, 2),
     round(avg(d_vs_promise)::numeric, 2)
 FROM durations;
 
--- 看"相对承诺"那一行：p50 如果是很大的负数，说明平台的承诺时间刻意留了
--- 很大缓冲。这是个有意思的运营发现 —— 保守承诺能提升准时率指标，
--- 但也可能因为"显示要等 30 天"而在下单环节就流失了用户。
+-- Look at the "vs promise" row: if p50 is a large negative number, the
+-- platform's promised date has a big buffer. An interesting ops finding —
+-- conservative promises boost the on-time metric, but showing "expect 30
+-- days" may lose customers at the order step.
 
 
 -- ---------------------------------------------------------------------
--- 履约延迟 → 差评：漏斗和满意度的关联
+-- Fulfilment delay → bad reviews: linking the funnel to satisfaction
 -- ---------------------------------------------------------------------
--- 这一步把"运营指标"和"用户体验"连起来，是分析师价值的体现。
+-- This step connects an "ops metric" to "customer experience" — where the
+-- analyst's value shows.
 WITH delivered AS (
     SELECT
         o.order_id,
@@ -226,7 +238,7 @@ WITH delivered AS (
       AND o.order_estimated_delivery_date IS NOT NULL
 ),
 joined AS (
-    -- ⚠️ order_reviews 一个订单可能多条评价，先去重到订单粒度
+    -- ⚠️ one order can have multiple review rows; dedupe to order grain first
     SELECT
         d.order_id,
         d.days_late,
@@ -238,12 +250,12 @@ joined AS (
 )
 SELECT
     CASE
-        WHEN days_late <= -10 THEN 'a. 提前10天以上'
-        WHEN days_late <   0  THEN 'b. 提前送达'
-        WHEN days_late =   0  THEN 'c. 准时'
-        WHEN days_late <=  3  THEN 'd. 延迟1-3天'
-        WHEN days_late <=  7  THEN 'e. 延迟4-7天'
-        ELSE                       'f. 延迟7天以上'
+        WHEN days_late <= -10 THEN 'a. 10+ days early'
+        WHEN days_late <   0  THEN 'b. early'
+        WHEN days_late =   0  THEN 'c. on time'
+        WHEN days_late <=  3  THEN 'd. 1-3 days late'
+        WHEN days_late <=  7  THEN 'e. 4-7 days late'
+        ELSE                       'f. 7+ days late'
     END                                        AS delivery_bucket,
     count(*)                                   AS orders,
     round(avg(review_score)::numeric, 3)       AS avg_score,
@@ -253,20 +265,20 @@ FROM joined
 GROUP BY 1
 ORDER BY 1;
 
--- 预期能看到非常陡峭的下降：一旦延迟，差评率会几倍增长。
--- 这就是一条能直接给业务的结论：
--- "把延迟率降低 1pp，预计能减少 N 条差评。"
+-- Expect a very steep drop: once delivery is late, the bad-review rate
+-- multiplies. That's a conclusion you can hand straight to the business:
+-- "reducing the delay rate by 1pp is expected to prevent N bad reviews."
 
 
 -- =====================================================================
--- 📝 结论写在这里
+-- 📝 Conclusions
 -- =====================================================================
--- 1. 最终签收率 ____%，但 7 天内签收率仅 ____%
--- 2. 最大流失环节是：__________，流失 ____ 单
--- 3. 端到端时长 p50 = ___ 天，p95 = ___ 天
--- 4. 延迟 7 天以上的订单，差评率是准时订单的 ___ 倍
--- 5. 关键取舍：状态字段与时间戳矛盾时我选择信 ______，理由 ______
--- 6. 局限性：
---    - 无浏览/加购数据，无法做"访问→下单"的前半段漏斗
---    - 剔除了 2018-08 之后的订单以避免右删失，会略微低估近期表现
+-- 1. Final delivery rate ____%, but 7-day delivery rate only ____%
+-- 2. Biggest drop-off step: __________, losing ____ orders
+-- 3. End-to-end duration p50 = ___ days, p95 = ___ days
+-- 4. Orders 7+ days late have a bad-review rate ___x that of on-time orders
+-- 5. Key trade-off: when status and timestamp conflict I chose to trust ______, because ______
+-- 6. Limitations:
+--    - no browsing/cart data, so the "visit → order" front half isn't possible
+--    - excluded orders after 2018-08 to avoid right-censoring, slightly understating recent performance
 -- =====================================================================

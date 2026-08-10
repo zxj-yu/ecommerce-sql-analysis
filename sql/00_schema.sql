@@ -1,18 +1,19 @@
 -- =====================================================================
--- 00_schema.sql — Olist 原始表建表 DDL
+-- 00_schema.sql — DDL for the raw Olist tables
 -- =====================================================================
--- 设计说明（面试时可以讲的点）：
+-- Design notes (points worth discussing in an interview):
 --
--- 1) 原始层（raw schema）不加任何约束、不做任何清洗。
---    理由：约束加在原始层会导致导入失败，让你看不到"数据到底有多脏"。
---    脏数据本身是分析结论的一部分，必须先完整落地、再在 02 里量化。
+-- 1) The raw layer adds NO constraints and does NO cleaning.
+--    Reason: constraints on the raw layer make loading fail and hide
+--    just how dirty the data really is. The dirtiness is itself part of
+--    the analysis — land everything intact first, quantify it in 02.
 --
--- 2) 主键 / 外键在导入完成后单独添加（见文件末尾），这样：
---    - 导入速度快一个数量级（无需逐行检查约束）
---    - 加约束失败时，失败信息本身就是一条数据质量发现
+-- 2) Primary/foreign keys are added AFTER loading (end of 01), so that:
+--    - loading is an order of magnitude faster (no per-row checks)
+--    - when a constraint fails to add, the failure IS a data-quality finding
 --
--- 3) customer_id vs customer_unique_id 是这个数据集最大的陷阱，
---    详见 04_cohort_retention.sql 开头的说明。
+-- 3) customer_id vs customer_unique_id is the biggest trap in this
+--    dataset — see the note at the top of 04_cohort_retention.sql.
 -- =====================================================================
 
 DROP SCHEMA IF EXISTS raw CASCADE;
@@ -22,42 +23,44 @@ SET search_path TO raw, public;
 
 
 -- ---------------------------------------------------------------------
--- 客户表
--- 注意：customer_id 是「订单级」的客户标识，一个真实的人每下一单
---       就会有一个新的 customer_id。customer_unique_id 才是人。
+-- Customers
+-- Note: customer_id is the ORDER-LEVEL customer key — a real person gets
+--       a new customer_id on every order. customer_unique_id is the person.
 -- ---------------------------------------------------------------------
 CREATE TABLE customers (
-    customer_id              TEXT,   -- 订单级 ID，与 orders 一一对应
-    customer_unique_id       TEXT,   -- 真实用户 ID，做留存/复购必须用这个
-    customer_zip_code_prefix TEXT,   -- 用 TEXT 不用 INT：前导零有意义
+    customer_id              TEXT,   -- order-level ID, 1:1 with orders
+    customer_unique_id       TEXT,   -- real user ID; required for retention/repeat analysis
+    customer_zip_code_prefix TEXT,   -- TEXT not INT: leading zeros are meaningful
     customer_city            TEXT,
     customer_state           TEXT
 );
 
 
 -- ---------------------------------------------------------------------
--- 订单主表
--- order_status 取值：delivered / shipped / canceled / unavailable /
---                    invoiced / processing / created / approved
--- 四个时间戳都可能为 NULL，NULL 的分布本身就是业务信号。
+-- Orders
+-- order_status values: delivered / shipped / canceled / unavailable /
+--                      invoiced / processing / created / approved
+-- All four timestamps can be NULL; the NULL pattern is itself a signal.
 -- ---------------------------------------------------------------------
 CREATE TABLE orders (
     order_id                      TEXT,
     customer_id                   TEXT,
     order_status                  TEXT,
-    order_purchase_timestamp      TIMESTAMP,  -- 下单
-    order_approved_at             TIMESTAMP,  -- 支付通过
-    order_delivered_carrier_date  TIMESTAMP,  -- 交给物流
-    order_delivered_customer_date TIMESTAMP,  -- 客户签收
-    order_estimated_delivery_date TIMESTAMP   -- 承诺送达时间
+    order_purchase_timestamp      TIMESTAMP,  -- purchase
+    order_approved_at             TIMESTAMP,  -- payment approved
+    order_delivered_carrier_date  TIMESTAMP,  -- handed to carrier
+    order_delivered_customer_date TIMESTAMP,  -- delivered to customer
+    order_estimated_delivery_date TIMESTAMP   -- promised delivery date
 );
 
 
 -- ---------------------------------------------------------------------
--- 订单商品明细
--- 粒度：(order_id, order_item_id)。order_item_id 是订单内序号，不是全局 ID。
--- 重要：同一商品买 2 件 = 2 行，不是 quantity=2。算 GMV 时别乘错。
--- freight_value 是「该行分摊的运费」，不是整单运费。
+-- Order line items
+-- Grain: (order_id, order_item_id). order_item_id is a within-order
+--        sequence number, not a global ID.
+-- Important: buying 2 of a product = 2 rows, not quantity=2. Don't
+--            multiply when computing GMV.
+-- freight_value is the freight allocated to THAT line, not the whole order.
 -- ---------------------------------------------------------------------
 CREATE TABLE order_items (
     order_id            TEXT,
@@ -71,39 +74,41 @@ CREATE TABLE order_items (
 
 
 -- ---------------------------------------------------------------------
--- 支付表
--- 粒度：(order_id, payment_sequential)。一单可拆多笔支付（如多张卡）。
--- 陷阱：SUM(payment_value) 通常 ≠ SUM(price + freight_value)，
---       因为有优惠券（payment_type='voucher'）。见 03。
+-- Payments
+-- Grain: (order_id, payment_sequential). One order can split across
+--        multiple payments (e.g. several cards).
+-- Trap: SUM(payment_value) usually != SUM(price + freight_value),
+--       because of vouchers (payment_type='voucher'). See 03.
 -- ---------------------------------------------------------------------
 CREATE TABLE order_payments (
     order_id             TEXT,
     payment_sequential   INT,
     payment_type         TEXT,   -- credit_card / boleto / voucher / debit_card / not_defined
-    payment_installments INT,    -- 分期数
+    payment_installments INT,    -- number of instalments
     payment_value        NUMERIC(12,2)
 );
 
 
 -- ---------------------------------------------------------------------
--- 评价表
--- 粒度陷阱：review_id 不唯一！同一个 review_id 可能关联多个 order_id。
---           直接当主键 join 会导致行数膨胀。02 里会量化这个问题。
+-- Reviews
+-- Grain trap: review_id is NOT unique! The same review_id can be tied to
+--             multiple order_ids. Joining on it as a key inflates rows.
+--             02 quantifies this.
 -- ---------------------------------------------------------------------
 CREATE TABLE order_reviews (
     review_id               TEXT,
     order_id                TEXT,
     review_score            INT,     -- 1-5
     review_comment_title    TEXT,
-    review_comment_message  TEXT,    -- 含换行，导入时必须走 CSV 解析器
+    review_comment_message  TEXT,    -- contains newlines; must load via the CSV parser
     review_creation_date    TIMESTAMP,
     review_answer_timestamp TIMESTAMP
 );
 
 
 -- ---------------------------------------------------------------------
--- 商品表
--- 注意原始 CSV 里 "lenght" 是拼写错误，这里保持原样以便直接 COPY。
+-- Products
+-- Note: "lenght" is misspelled in the original CSV; kept as-is so COPY works.
 -- ---------------------------------------------------------------------
 CREATE TABLE products (
     product_id                 TEXT,
@@ -119,7 +124,7 @@ CREATE TABLE products (
 
 
 -- ---------------------------------------------------------------------
--- 卖家表
+-- Sellers
 -- ---------------------------------------------------------------------
 CREATE TABLE sellers (
     seller_id              TEXT,
@@ -130,7 +135,7 @@ CREATE TABLE sellers (
 
 
 -- ---------------------------------------------------------------------
--- 品类名翻译（葡萄牙语 → 英语）
+-- Category-name translation (Portuguese → English)
 -- ---------------------------------------------------------------------
 CREATE TABLE product_category_translation (
     product_category_name         TEXT,
@@ -139,9 +144,10 @@ CREATE TABLE product_category_translation (
 
 
 -- ---------------------------------------------------------------------
--- 地理位置表
--- 粒度：zip 前缀不唯一，一个前缀有多条经纬度记录。
--- 直接 join 会造成笛卡尔膨胀 —— 必须先聚合成每个前缀一行。
+-- Geolocation
+-- Grain: the zip prefix is NOT unique — one prefix has many lat/lng rows.
+-- Joining directly causes a Cartesian blow-up — must aggregate to one row
+-- per prefix first.
 -- ---------------------------------------------------------------------
 CREATE TABLE geolocation (
     geolocation_zip_code_prefix TEXT,
