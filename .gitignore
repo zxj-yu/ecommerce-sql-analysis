@@ -1,0 +1,5 @@
+data/*.csv
+data/*.zip
+*.log
+.DS_Store
+out/

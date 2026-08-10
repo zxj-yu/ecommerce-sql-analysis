@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:16
+    container_name: olist_pg
+    environment:
+      POSTGRES_USER: olist
+      POSTGRES_PASSWORD: olist
+      POSTGRES_DB: olist
+    ports:
+      - "5433:5432"          # 用 5433 避免和本机已有 Postgres 冲突
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./data:/data:ro      # CSV 挂进容器，供 COPY 使用
+      - ./sql:/sql:ro
+    # 加大内存参数，让执行计划实验更接近生产环境
+    command: >
+      postgres
+      -c shared_buffers=512MB
+      -c work_mem=32MB
+      -c maintenance_work_mem=256MB
+      -c random_page_cost=1.1
+      -c track_io_timing=on
+
+volumes:
+  pgdata:
